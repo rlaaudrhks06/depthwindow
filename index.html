@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>depthwindow</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 12px ui-monospace, monospace; overflow: hidden; }
+  #view { position: fixed; inset: 0; width: 100%; height: 100%; }
+  #panel { position: fixed; top: 8px; left: 8px; width: 340px; background: #000c; padding: 8px; border-radius: 6px; }
+  #panel.hidden { display: none; }
+  #preview { width: 320px; display: block; cursor: crosshair; }
+  #stats { margin: 6px 0; white-space: pre; }
+  #cam { display: none; }
+  .row { margin: 4px 0; }
+  input[type=number] { width: 64px; }
+</style>
+<script>
+// 오류를 화면 왼쪽 아래에 띄우고 tools/serve.py 기록에도 남긴다(크롬 개발자 도구 없이 확인하기 위함).
+(() => {
+  const report = (msg) => {
+    const el = document.getElementById('err') || document.body.appendChild(Object.assign(document.createElement('pre'), { id: 'err' }));
+    el.style.cssText = 'position:fixed;left:8px;bottom:8px;max-width:90vw;color:#f66;background:#000d;padding:8px;white-space:pre-wrap;z-index:9';
+    el.textContent += msg + '\n';
+    fetch('/log', { method: 'POST', body: JSON.stringify([{ kind: 'error', t: performance.now() / 1000, msg }]) }).catch(() => {});
+  };
+  addEventListener('error', (e) => report(`${e.message} @ ${e.filename}:${e.lineno}:${e.colno}`));
+  addEventListener('unhandledrejection', (e) => report(`unhandled: ${e.reason?.stack || e.reason}`));
+})();
+</script>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+  "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/vision_bundle.mjs"
+} }
+</script>
+</head>
+<body>
+<canvas id="view"></canvas>
+<video id="cam" playsinline muted></video>
+<div id="latbar" style="position:fixed;top:0;bottom:0;width:12px;background:#fff;display:none"></div>
+<div id="notfs" style="position:fixed;inset:0;display:grid;place-items:center;color:#888;font-size:16px">전체 화면에서만 장면을 그린다 — '전체 화면' 버튼</div>
+<div id="guide" style="position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;color:#fff;font-size:22px;display:none;pointer-events:none;background:#000a;padding:16px 24px;border-radius:12px">
+  <div id="gtext"></div>
+  <div id="gtime" style="font-size:44px;margin:6px 0"></div>
+  <div id="gauge" style="position:relative;width:600px;height:24px;margin:8px auto;border-top:2px solid #777">
+    <div id="gtarget" style="position:absolute;top:-13px;width:22px;height:22px;border:3px solid #0cf;border-radius:50%;transform:translateX(-50%)"></div>
+    <div id="gnow" style="position:absolute;top:-9px;width:16px;height:16px;background:#fc0;border-radius:50%;transform:translateX(-50%)"></div>
+  </div>
+</div>
+<div id="vignette" style="position:fixed;inset:0;pointer-events:none;display:none;background:radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,0.85) 100%)"></div>
+<div id="eyemode" style="position:fixed;top:8px;right:12px;color:#8cf;font-size:14px;pointer-events:none">기준 눈: 두 눈 중간 (E로 변경)</div>
+<div id="panel">
+  <canvas id="preview" width="320" height="180"></canvas>
+  <div id="stats">카메라 시작 전</div>
+  <details open><summary>보정</summary>
+    <div class="row">패널 가로 <input id="pw" type="number" step="0.1"> 세로 <input id="ph" type="number" step="0.1"> mm</div>
+    <div class="row">렌즈–윗변(위 +) <input id="lens" type="number" step="0.5"> mm</div>
+    <div class="row">눈–화면 거리 <input id="dist" type="number" step="5" value="500"> mm</div>
+    <div class="row"><button id="card">카드 양 끝 클릭</button> <span id="cardpx">-</span></div>
+    <div class="row"><button id="calc">보정 계산·저장</button></div>
+    <div class="row">δ 미세 <input id="dfine" type="range" min="-10" max="10" step="0.5" value="0"> f 배율 <input id="ffine" type="range" min="0.9" max="1.1" step="0.005" value="1"></div>
+    <div class="row" id="calinfo"></div>
+  </details>
+  <details open><summary>기록</summary>
+    <div class="row">
+      <button data-rec="still">정지</button><button data-rec="slow">좌우 천천히</button>
+      <button data-rec="fast">좌우 빠르게</button><button data-rec="depth">앞뒤</button>
+      <button id="stop">멈춤</button><button id="dl">CSV</button>
+    </div>
+    <div class="row"><label><input id="lat" type="checkbox"> 지연 막대(머리 x × 5)</label></div>
+  </details>
+  <details open><summary>장면</summary>
+    <div class="row">
+      <label><input type="checkbox" data-scn="tunnel" checked>터널</label>
+      <label><input type="checkbox" data-scn="targets" checked>과녁</label>
+      <label><input type="checkbox" data-scn="frame" checked>창틀</label>
+      <label><input type="checkbox" data-scn="bars" checked>z=0 막대</label>
+    </div>
+    <div class="row">
+      <label><input type="checkbox" data-scn="shadows" checked>그림자</label>
+      <label><input type="checkbox" data-scn="popout" checked>돌출 물체</label>
+      <label><input type="checkbox" data-scn="vignette" checked>비네팅</label>
+    </div>
+    <div class="row">창틀 깊이 <input id="fdepth" type="range" min="20" max="150" step="5" value="60"> <span id="fdepthv">60</span> mm</div>
+  </details>
+  <details open><summary>시점</summary>
+    <div class="row">배율 좌우 <input id="gx" type="range" min="1" max="4" step="0.1" value="2"> <span id="gxv">2</span></div>
+    <div class="row">배율 상하 <input id="gy" type="range" min="1" max="4" step="0.1" value="2"> <span id="gyv">2</span></div>
+    <div class="row">배율 앞뒤 <input id="gz" type="range" min="1" max="3" step="0.1" value="1.5"> <span id="gzv">1.5</span></div>
+  </details>
+  <div class="row"><button id="fs">전체 화면</button> <button id="hide">패널 숨김(H)</button></div>
+</div>
+<script type="module">
+import { startTracker, eyeFromIris, calibrate, cameraOffset, DEFAULT_CAL, ipdFromIris } from './src/track.js';
+import { Vec3Filter, OutlierGate } from './src/filter.js';
+import { depthLimits, jitterBudgetMm } from './src/view.js';
+import { RollingStats, loadCal, saveCal, formatStats, downloadCsv, protocolAt } from './src/hud.js';
+import { drawArea, offAxis, projectToScreen, viewEye } from './src/view.js';
+import { createCheckScene, RODS } from './src/scene.js';
+
+const $ = (id) => document.getElementById(id);
+const view = createCheckScene($('view'));
+const scn = { tunnel: true, targets: true, frame: true, bars: true, shadows: true, popout: true, vignette: true, frameDepth: 60 };
+document.querySelectorAll('[data-scn]').forEach((c) => {
+  c.onchange = () => { scn[c.dataset.scn] = c.checked; view.set(scn); };
+});
+$('fdepth').oninput = (e) => { scn.frameDepth = +e.target.value; $('fdepthv').textContent = e.target.value; view.set(scn); };
+const video = $('cam'), preview = $('preview'), pctx = preview.getContext('2d');
+
+let cal = loadCal(localStorage, DEFAULT_CAL);
+if (cal.ipdSource !== 'card') cal = { ...cal, f: DEFAULT_CAL.f }; // 카드 보정이 아니면 저장된 f 대신 현재 추정값을 쓴다
+
+// 보여 줄 시점: 정중앙 맞추기(origin)와 축별 배율. P로 물리 시점(맞추기 없음, 배율 1)과 전환한다.
+const viewCfg = { origin: null, physical: false, gain: { x: 2, y: 2, z: 1.5 }, goodFrames: 0 };
+const curView = () => (viewCfg.physical ? state.eye : viewEye(state.eye, viewCfg.origin, viewCfg.gain));
+const fine = { delta: 0, fScale: 1 };
+const effCal = () => ({ ...cal, f: cal.f * fine.fScale, deltaMm: cal.deltaMm + fine.delta });
+
+$('pw').value = cal.panelMm.w; $('ph').value = cal.panelMm.h;
+$('lens').value = (cal.deltaMm - cal.panelMm.h / 2).toFixed(1);
+// 눈 간격 자동: 정면(|yaw| < 10°) 프레임의 홍채 비율 추정값 중앙값. 카드 보정을 하면 자동을 끈다.
+const ipdAuto = { est: [], saved: false };
+const showCal = () => {
+  const src = cal.ipdSource === 'card' ? '카드' : `홍채 자동 ${ipdAuto.est.length}/60`;
+  $('calinfo').textContent = `f ${cal.f.toFixed(1)} px  IPD ${cal.ipdMm.toFixed(2)} mm (${src})  δ ${cal.deltaMm.toFixed(2)} mm`;
+};
+function updateIpdAuto(s, ipdPx) {
+  if (cal.ipdSource === 'card' || Math.abs(s.yaw) > 10 * Math.PI / 180 || !s.irisPx) return;
+  ipdAuto.est.push(ipdFromIris(ipdPx, s.irisPx));
+  if (ipdAuto.est.length > 90) ipdAuto.est.shift();
+  if (ipdAuto.est.length < 60) return;
+  const sorted = [...ipdAuto.est].sort((a, b) => a - b);
+  cal = { ...cal, ipdMm: sorted[sorted.length >> 1], ipdSource: 'iris' };
+  if (!ipdAuto.saved) { ipdAuto.saved = true; saveCal(localStorage, cal); filter.reset(); }
+}
+showCal();
+
+// 0단계 측정 세션 튜닝값: 정지 σ 0.12 mm, 움직임 지연 약 20 ms (minCutoff 1, beta 0은 140 ms)
+const filter = new Vec3Filter({ minCutoff: 0.3, beta: 0.05 });
+const gate = new OutlierGate();
+const st = {
+  sx: new RollingStats(1), sy: new RollingStats(1), sz: new RollingStats(1),
+  rx: new RollingStats(1), ry: new RollingStats(1), cam: new RollingStats(1), render: new RollingStats(1),
+};
+const state = { eyeMode: 'mid', found: false, eye: { x: 0, y: 0, z: 500 }, raw: null, last: null, inferMs: 0, yawDeg: 0, pipeMs: null, settingsFps: null };
+const rec = { label: null, rows: [] };
+// tools/serve.py로 띄웠을 때만 저장된다. 일반 정적 서버면 POST가 실패하고 무시된다.
+const autoLog = [];
+let cardClicks = null;
+
+const { settings } = await startTracker(video, (s) => {
+  state.last = s;
+  state.inferMs = s.inferMs;
+  st.cam.push(s.t, 0);
+  state.pipeMs = s.meta?.captureTime ? s.meta.expectedDisplayTime - s.meta.captureTime : null;
+  state.found = s.found;
+  if (!s.found) autoLog.push({ kind: 'cam', t: s.t, found: false, inferMs: s.inferMs, frameDt: s.frameDt });
+  if (s.found) {
+    const raw = eyeFromIris(s.a, s.b, s.img, effCal(), s.yaw, state.eyeMode);
+    const ipdPx = Math.hypot(s.a.x - s.b.x, s.a.y - s.b.y);
+    state.yawDeg = s.yaw * 180 / Math.PI;
+    if (!gate.accept(ipdPx / Math.cos(s.yaw), raw, s.t)) {
+      state.rejected = (state.rejected ?? 0) + 1;
+      autoLog.push({ kind: 'cam', t: s.t, found: true, rejected: true, label: rec.label, rawX: raw.x, rawY: raw.y, rawZ: raw.z,
+        yaw: s.yaw, pose: s.pose, irisA: s.a, irisB: s.b, ipdPx, inferMs: s.inferMs, frameDt: s.frameDt });
+      drawPreview(s);
+      return;
+    }
+    updateIpdAuto(s, ipdPx);
+    const eye = filter.filter(raw, s.t);
+    state.raw = raw; state.eye = eye;
+    if (!viewCfg.origin && ++viewCfg.goodFrames >= 30) recenter(); // 시작 1초 뒤 자동으로 정중앙 맞추기
+    st.sx.push(s.t, eye.x); st.sy.push(s.t, eye.y); st.sz.push(s.t, eye.z);
+    st.rx.push(s.t, raw.x); st.ry.push(s.t, raw.y);
+    if (rec.label) rec.rows.push({ t: s.t, label: rec.label, rawX: raw.x, rawY: raw.y, rawZ: raw.z, x: eye.x, y: eye.y, z: eye.z, inferMs: s.inferMs, frameDt: s.frameDt });
+    autoLog.push({ kind: 'cam', t: s.t, found: true, label: rec.label, eyeMode: state.eyeMode, rawX: raw.x, rawY: raw.y, rawZ: raw.z, x: eye.x, y: eye.y, z: eye.z,
+      inferMs: s.inferMs, frameDt: s.frameDt, yaw: s.yaw, pose: s.pose, irisA: s.a, irisB: s.b, img: s.img,
+      ipdPx, irisPx: s.irisPx, pipeMs: state.pipeMs,
+      f: effCal().f, ipdMm: cal.ipdMm, deltaMm: effCal().deltaMm });
+  }
+  drawPreview(s);
+});
+state.settingsFps = settings.frameRate;
+
+function drawPreview(s) {
+  preview.height = Math.round(320 * s.img.h / s.img.w);
+  const k = preview.width / s.img.w;
+  pctx.drawImage(video, 0, 0, preview.width, preview.height);
+  if (!s.found) return;
+  pctx.fillStyle = '#0f0';
+  for (const p of [s.a, s.b]) pctx.fillRect(p.x * k - 2, p.y * k - 2, 4, 4);
+  pctx.fillStyle = '#0ff';
+  for (const p of s.ring ?? []) pctx.fillRect(p.x * k - 1, p.y * k - 1, 2, 2);
+}
+
+// 보정: 카드 양 끝 두 번 클릭 → 영상 픽셀 폭
+$('card').onclick = () => { cardClicks = []; $('cardpx').textContent = '첫 끝 클릭'; };
+preview.onclick = (e) => {
+  if (!cardClicks || !state.last) return;
+  const k = state.last.img.w / preview.clientWidth;
+  cardClicks.push(e.offsetX * k);
+  if (cardClicks.length === 2) {
+    state.cardPx = Math.abs(cardClicks[1] - cardClicks[0]);
+    $('cardpx').textContent = `${state.cardPx.toFixed(1)} px`;
+    cardClicks = null;
+  } else $('cardpx').textContent = '다른 끝 클릭';
+};
+$('calc').onclick = () => {
+  const s = state.last;
+  if (!s?.found || !state.cardPx) { $('calinfo').textContent = '얼굴과 카드 측정이 필요하다'; return; }
+  const panelMm = { w: +$('pw').value, h: +$('ph').value };
+  const { f, ipdMm } = calibrate({ cardPx: state.cardPx, distanceMm: +$('dist').value, ipdPx: Math.hypot(s.a.x - s.b.x, s.a.y - s.b.y) / Math.cos(s.yaw) });
+  cal = { f, ipdMm, panelMm, deltaMm: cameraOffset(panelMm, +$('lens').value), ipdSource: 'card' };
+  saveCal(localStorage, cal); filter.reset(); showCal();
+};
+$('dfine').oninput = (e) => { fine.delta = +e.target.value; };
+for (const ax of ['x', 'y', 'z']) {
+  $(`g${ax}`).oninput = (e) => { viewCfg.gain[ax] = +e.target.value; $(`g${ax}v`).textContent = e.target.value; showMode(); };
+}
+$('ffine').oninput = (e) => { fine.fScale = +e.target.value; };
+
+// 기록
+document.querySelectorAll('[data-rec]').forEach((b) => { b.onclick = () => { rec.label = b.dataset.rec; }; });
+$('stop').onclick = () => { rec.label = null; };
+$('dl').onclick = () => downloadCsv(rec.rows, `depthwindow-${Date.now()}.csv`);
+
+// 화면
+$('fs').onclick = () => document.documentElement.requestFullscreen();
+const togglePanel = () => $('panel').classList.toggle('hidden');
+$('hide').onclick = togglePanel;
+addEventListener('keydown', (e) => { if (e.code === 'KeyH') togglePanel(); });
+
+// 기준 눈: 한쪽 눈을 감고 볼 때는 뜬 눈 위치에서 투영해야 한다.
+const EYE_MODES = { mid: '두 눈 중간', left: '왼눈(오른눈은 감기)', right: '오른눈(왼눈은 감기)' };
+function recenter() { viewCfg.origin = { ...state.eye }; showMode(); autoLog.push({ kind: 'env', t: performance.now() / 1000, origin: viewCfg.origin }); }
+function showMode() {
+  const v = viewCfg.physical ? '물리 시점(배율 1)' : `정중앙 맞춤, 배율 ${viewCfg.gain.x}/${viewCfg.gain.y}/${viewCfg.gain.z}`;
+  $('eyemode').textContent = `기준 눈: ${EYE_MODES[state.eyeMode]} (E) · ${v} (P 전환, R 다시 맞추기) · 스페이스: 측정`;
+}
+addEventListener('keydown', (e) => {
+  // 한글 입력 상태에서도 동작하도록 글자(e.key) 대신 키 위치(e.code)로 판단한다
+  if (e.code === 'KeyR') recenter();
+  if (e.code === 'KeyP') { viewCfg.physical = !viewCfg.physical; showMode(); }
+});
+addEventListener('keydown', (e) => {
+  if (e.code !== 'KeyE') return;
+  const keys = Object.keys(EYE_MODES);
+  state.eyeMode = keys[(keys.indexOf(state.eyeMode) + 1) % keys.length];
+  filter.reset();
+  showMode();
+  autoLog.push({ kind: 'env', t: performance.now() / 1000, eyeMode: state.eyeMode });
+});
+
+// 안내 측정: 전체 화면에서 스페이스바로 시작. 단계 label이 rec.label로 기록에 붙는다.
+const proto = { start: null, label: null, base: null, done: false };
+addEventListener('keydown', (e) => {
+  if (e.code === 'Space' && document.fullscreenElement && proto.start === null) {
+    proto.start = performance.now(); proto.done = false; e.preventDefault();
+  }
+});
+const GAUGE_MM = 120; // 게이지 끝 = ±120 mm
+function updateGuide(now, fs) {
+  const g = $('guide');
+  g.style.display = fs ? 'block' : 'none';
+  if (!fs) return;
+  const show = (text, time, gauge) => { $('gtext').textContent = text; $('gtime').textContent = time; $('gauge').style.display = gauge ? 'block' : 'none'; };
+  if (proto.start === null) { // 측정 중이 아니면 가운데를 가리지 않는다(끝난 직후 3초만 알림)
+    g.style.display = proto.done && now - proto.doneAt < 3000 ? 'block' : 'none';
+    show('측정 끝', '', false);
+    return;
+  }
+  const p = protocolAt((now - proto.start) / 1000);
+  if (!p) { proto.start = null; proto.done = true; proto.doneAt = now; rec.label = null; return; }
+  if (p.step.label !== proto.label) { proto.label = p.step.label; proto.base = state.raw ? { ...state.raw } : null; }
+  rec.label = p.step.label;
+  const turned = p.step.axis && Math.abs(state.yawDeg) > 35; // 이보다 크면 먼 쪽 눈 추적이 부정확해진다
+  show(turned ? '고개가 너무 많이 돌아갔어요 — 추적이 부정확해집니다' : p.step.text, Math.ceil(p.remain), Boolean(p.step.axis));
+  $('gtext').style.color = turned ? '#f55' : '#fff';
+  if (!p.step.axis) return;
+  const pos = (mm) => `${50 + 50 * Math.max(-1, Math.min(1, mm / GAUGE_MM))}%`;
+  $('gtarget').style.left = pos(p.target);
+  const ax = p.step.axis;
+  $('gnow').style.left = state.raw && proto.base ? pos(state.raw[ax] - proto.base[ax]) : '50%';
+}
+
+// 막대가 화면 위에 그려진 모습: 뒤끝·앞끝 위치(mm), 화면 위 기울기(°, +x축 기준 반시계), 화면 위 길이(mm)
+function rodOnScreen({ x, y, z0, z1 }) {
+  const v = curView();
+  const back = projectToScreen(v, { x, y, z: z0 });
+  const front = projectToScreen(v, { x, y, z: z1 });
+  const dx = front.x - back.x, dy = front.y - back.y;
+  return { x, y, back, front, angleDeg: Math.atan2(dy, dx) * 180 / Math.PI, lengthMm: Math.hypot(dx, dy) };
+}
+const logEnv = () => autoLog.push({ kind: 'env', t: performance.now() / 1000, screen: { w: screen.width, h: screen.height },
+  inner: { w: innerWidth, h: innerHeight }, dpr: devicePixelRatio, fullscreen: Boolean(document.fullscreenElement), cal: effCal() });
+logEnv();
+addEventListener('resize', logEnv);
+document.addEventListener('fullscreenchange', logEnv);
+
+let lastHud = 0;
+setInterval(() => {
+  if (!autoLog.length) return;
+  fetch('/log', { method: 'POST', body: JSON.stringify(autoLog.splice(0)) }).catch(() => {});
+}, 1000);
+function frame(now) {
+  st.render.push(now / 1000, 0);
+  const fs = Boolean(document.fullscreenElement);
+  $('notfs').style.display = fs ? 'none' : 'grid';
+  updateGuide(now, fs);
+  $('vignette').style.display = 'none';
+  if (fs) {
+    $('vignette').style.display = scn.vignette ? 'block' : 'none';
+    const area = drawArea(cal.panelMm, { w: screen.width, h: screen.height }, { w: innerWidth, h: innerHeight });
+    const v = curView();
+    const pop = view.render(v, area, now / 1000);
+    const { l, r, b, t } = offAxis(area, v, 10, 5000);
+    autoLog.push({ kind: 'render', t: now / 1000, label: rec.label, eyeMode: state.eyeMode, eye: { ...state.eye }, view: v,
+      physical: viewCfg.physical, origin: viewCfg.origin, gain: viewCfg.gain, area, frustum: { l, r, b, t }, rods: RODS.map(rodOnScreen), scene: { ...scn }, pop });
+  }
+  const bar = $('latbar');
+  bar.style.display = $('lat').checked && state.raw ? 'block' : 'none';
+  if (state.raw) bar.style.left = `calc(50% + ${state.raw.x * 5}px)`;
+  if (now - lastHud > 100) {
+    lastHud = now;
+    showCal();
+    const j = jitterBudgetMm(cal.panelMm);
+    const g = viewCfg.physical ? 1 : Math.max(viewCfg.gain.x, viewCfg.gain.y);
+    const sigma = g * Math.max(st.sx.std(), st.sy.std()); // 배율만큼 화면 떨림도 커진다
+    $('stats').textContent = formatStats({
+      camFps: st.cam.rate(), renderFps: st.render.rate(), settingsFps: state.settingsFps, inferMs: state.inferMs,
+      found: state.found, eye: state.eye, yawDeg: state.yawDeg,
+      sigma: { x: st.sx.std(), y: st.sy.std(), z: st.sz.std() }, sigmaRaw: { x: st.rx.std(), y: st.ry.std() },
+      limits: depthLimits(state.eye.z, sigma, j), pipeMs: state.pipeMs, rejected: state.rejected,
+      recLabel: rec.label, recCount: rec.rows.length,
+    });
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
